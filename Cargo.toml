@@ -1,0 +1,18 @@
+[package]
+name = "weftjournal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A crash-testable persistent byte-address space with generational object references"
+
+[lib]
+name = "weftjournal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "weftjournal"
+path = "src/bin/weftjournal.rs"
+
+[profile.release]
+overflow-checks = true
+

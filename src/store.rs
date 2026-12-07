@@ -1,5 +1,6 @@
 use crate::journal::{inactive_slot, read_selected, Checkpoint, RootEntry};
 use crate::mapping::{FaultPlan, Mapping, PersistEvent};
+use crate::migration::{self, EdgeMapping, MigrationReceipt};
 use crate::object::{self, Object, ObjectRef};
 use crate::proof::{self, AuditReport};
 use crate::reclaim::{self, ReclaimPlan, ReclaimResult};
@@ -162,6 +163,133 @@ impl Store {
             persisted_object_lines: 0,
             roots: self.checkpoint.roots().collect(),
         }))
+    }
+
+    /// Upgrade a v1 image using a caller-supplied parent-offset → child-offset
+    /// mapping, promoting those relationships into v2 generational references.
+    ///
+    /// Accepts anything that converts into [`EdgeMapping`]: an `EdgeMapping`
+    /// (by value or reference), a canonical `BTreeMap<u64, Vec<u64>>`, raw
+    /// `(u64, Vec<u64>)` rows, or a flat `(u64, u64)` edge list.
+    ///
+    /// Every mapping endpoint must name an existing allocated object; duplicate
+    /// parent rows or repeated child edges make the whole upgrade fail before
+    /// any byte is written. Mapped parent records are rewritten in place at
+    /// their original `(offset, generation)` identity, so the legacy root
+    /// stays readable at its original offset. All rewritten object lines and
+    /// a checksummed pre-image journal reach the barrier before the v2
+    /// checkpoint is published to the inactive slot; after an interruption the
+    /// same mapping can be passed again to a reopened store and the upgrade
+    /// resumes/repairs deterministically.
+    pub fn migrate_with_edges<M>(&mut self, mapping: M) -> Result<MigrationReceipt>
+    where
+        M: Into<EdgeMapping>,
+    {
+        let mapping = mapping.into();
+        self.apply_edge_migration(&mapping)
+    }
+
+    fn apply_edge_migration(&mut self, mapping: &EdgeMapping) -> Result<MigrationReceipt> {
+        self.ensure_usable()?;
+
+        if self.checkpoint.format_version == 2 {
+            // Idempotent retry: publication may have completed just before the
+            // interruption was reported (e.g. an after-barrier fault). The
+            // selected v2 checkpoint already names the complete graph, so only
+            // verify the mapping is reflected; never restore the pre-image
+            // journal over published records.
+            migration::verify_applied(&self.mapping, &self.checkpoint, mapping)?;
+            return Ok(MigrationReceipt {
+                previous_epoch: self.checkpoint.epoch,
+                committed_epoch: self.checkpoint.epoch,
+                checkpoint_slot: self.active_slot,
+                parents_upgraded: mapping.parent_count(),
+                edges_promoted: mapping.edge_count(),
+                rewritten_object_lines: 0,
+                backup_offset: None,
+            });
+        }
+
+        // Still on the v1 checkpoint: repair a rewrite phase interrupted by an
+        // injected crash (no-op when no valid pre-image journal is present).
+        if let Err(err) = migration::restore_backup(&mut self.mapping, &self.checkpoint) {
+            self.poisoned = true;
+            return Err(err);
+        }
+
+        let previous_epoch = self.checkpoint.epoch;
+        // Validation and encoding are pure: a rejection here never touches the
+        // file or the in-memory checkpoint.
+        let plan = migration::build_plan(&self.mapping, &self.checkpoint, mapping)?;
+
+        let mut next = self.checkpoint.clone();
+        next.format_version = 2;
+        next.epoch = previous_epoch.checked_add(1).ok_or(Error::LimitExceeded("checkpoint epoch"))?;
+
+        let outcome = (|| -> Result<(u64, Option<u64>)> {
+            let backup_offset = migration::write_backup(&mut self.mapping, &plan)?;
+            let rewritten_object_lines = migration::apply_rewrites(&mut self.mapping, &plan)?;
+            // The rewritten volatile image now contains the complete promoted
+            // graph; validate every reachable record and edge before publishing.
+            self.validate_graph(&next)?;
+            // The complete new graph (rewritten records) is durable before the
+            // v2 checkpoint that publishes it is written.
+            self.persist_checkpoint(&next)?;
+            Ok((rewritten_object_lines, backup_offset))
+        })();
+
+        let (rewritten_object_lines, backup_offset) = match outcome {
+            Ok(value) => value,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(err);
+            }
+        };
+        let checkpoint_slot = self.active_slot;
+        self.checkpoint = next;
+        Ok(MigrationReceipt {
+            previous_epoch,
+            committed_epoch: self.checkpoint.epoch,
+            checkpoint_slot,
+            parents_upgraded: plan.rewrites.len(),
+            edges_promoted: plan.edge_count,
+            rewritten_object_lines,
+            backup_offset,
+        })
+    }
+
+    /// Convenience form of [`Store::migrate_with_edges`] accepting any mapping
+    /// representation that converts into [`EdgeMapping`] (a canonical
+    /// `BTreeMap<u64, Vec<u64>>`, raw rows, or a flat edge list).
+    pub fn migrate_with_mapping<M>(&mut self, mapping: M) -> Result<MigrationReceipt>
+    where
+        M: Into<EdgeMapping>,
+    {
+        self.migrate_with_edges(mapping)
+    }
+
+    /// Mapping-driven migration returning the same [`CommitReceipt`] shape as
+    /// [`Store::migrate_to_v2`]. Returns `Ok(None)` when the image is already
+    /// at format version 2.
+    pub fn migrate_to_v2_with_edges(&mut self, mapping: &EdgeMapping) -> Result<Option<CommitReceipt>> {
+        self.ensure_usable()?;
+        if self.checkpoint.format_version == 2 {
+            return Ok(None);
+        }
+        let receipt = self.apply_edge_migration(mapping)?;
+        Ok(Some(CommitReceipt {
+            previous_epoch: receipt.previous_epoch,
+            committed_epoch: receipt.committed_epoch,
+            checkpoint_slot: receipt.checkpoint_slot,
+            persisted_object_lines: receipt.rewritten_object_lines,
+            roots: self.checkpoint.roots().collect(),
+        }))
+    }
+
+    /// Alias of [`Store::migrate_to_v2_with_edges`] for callers that name the
+    /// supplied data a "mapping".
+    pub fn migrate_to_v2_with_mapping(&mut self, mapping: &EdgeMapping) -> Result<Option<CommitReceipt>> {
+        self.migrate_to_v2_with_edges(mapping)
     }
 
     pub fn audit(&self) -> Result<AuditReport> {

@@ -16,6 +16,7 @@ pub enum Error {
     TransactionClosed,
     StorePoisoned,
     LimitExceeded(&'static str),
+    MigrationConflict(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +50,7 @@ impl Display for Error {
             Error::TransactionClosed => write!(f, "transaction is already closed"),
             Error::StorePoisoned => write!(f, "store must be reopened after an interrupted commit"),
             Error::LimitExceeded(limit) => write!(f, "format limit exceeded: {limit}"),
+            Error::MigrationConflict(msg) => write!(f, "migration mapping conflict: {msg}"),
         }
     }
 }

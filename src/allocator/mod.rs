@@ -85,6 +85,19 @@ impl AllocationTable {
         Ok(extent)
     }
 
+    /// Resolve a bare offset (as supplied by a v1 offset mapping) to the
+    /// currently allocated extent. The resolved extent carries the generation
+    /// that the promoted v2 reference must use.
+    pub fn find_offset(&self, offset: u64) -> Result<&Extent> {
+        let Some(extent) = self.extents.iter().find(|e| e.offset == offset) else {
+            return Err(Error::InvalidReference { offset, generation: 0 });
+        };
+        if extent.state != ExtentState::Allocated {
+            return Err(Error::InvalidReference { offset, generation: extent.generation });
+        }
+        Ok(extent)
+    }
+
     fn take_generation(&mut self) -> Result<u64> {
         let generation = self.next_generation;
         if generation == 0 || generation == u64::MAX {

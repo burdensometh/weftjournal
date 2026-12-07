@@ -20,6 +20,7 @@ pub enum AuditIssueKind {
     AllocationOverlap,
     AllocationGap,
     RootInvalid,
+    QuotaOvercommit,
     MetadataDrift,
 }
 
@@ -41,9 +42,10 @@ pub struct AuditReport {
     pub reachable_objects: BTreeSet<ObjectRef>,
     pub unreachable_objects: BTreeSet<ObjectRef>,
     pub edges: BTreeMap<ObjectRef, Vec<ObjectRef>>,
+    /// Scope owning each allocated object, as persisted in the checkpoint.
+    pub object_scopes: BTreeMap<ObjectRef, u16>,
     pub issues: Vec<AuditIssue>,
 }
-
 impl AuditReport {
     pub fn is_clean(&self) -> bool {
         self.issues.iter().all(|i| i.kind == AuditIssueKind::UnreachableAllocation)
@@ -70,6 +72,7 @@ fn audit_checkpoint(mapping: &Mapping, checkpoint: &Checkpoint, slot_offset: u64
     let mut objects = BTreeSet::new();
     let mut allocated_bytes = 0u64;
     let mut free_bytes = 0u64;
+    let mut object_scopes = BTreeMap::new();
     let mut sorted: Vec<&Extent> = checkpoint.allocations.extents().iter().collect();
     sorted.sort_by_key(|e| e.offset);
     let mut cursor = crate::DATA_START;
@@ -86,6 +89,7 @@ fn audit_checkpoint(mapping: &Mapping, checkpoint: &Checkpoint, slot_offset: u64
                 allocated_bytes = allocated_bytes.saturating_add(extent.len);
                 let reference = ObjectRef { offset: extent.offset, generation: extent.generation };
                 objects.insert(reference);
+                object_scopes.insert(reference, extent.scope);
                 match decode_persisted(mapping, reference, extent.len) {
                     Ok(object) => { edges.insert(reference, object.children); }
                     Err(err) => issues.push(AuditIssue { kind: AuditIssueKind::InvalidObject, offset: Some(extent.offset), message: err.to_string() }),
@@ -114,6 +118,15 @@ fn audit_checkpoint(mapping: &Mapping, checkpoint: &Checkpoint, slot_offset: u64
     for reference in &unreachable {
         issues.push(AuditIssue { kind: AuditIssueKind::UnreachableAllocation, offset: Some(reference.offset), message: format!("allocated object {reference} is unreachable and reclaimable") });
     }
+    // Re-derive each scope's charge from the extent map and confirm it fits the
+    // reserved limit.  The checkpoint decoder already rejects overcommit, so a
+    // clean audit independently proves no scope borrowed beyond its budget.
+    for record in checkpoint.allocations.scopes() {
+        let used = checkpoint.allocations.used_bytes(record.id);
+        if used > record.limit_bytes {
+            issues.push(AuditIssue { kind: AuditIssueKind::QuotaOvercommit, offset: None, message: format!("scope {:?} is charged {used} bytes but reserves only {}", record.name, record.limit_bytes) });
+        }
+    }
     Ok(AuditReport {
         epoch: checkpoint.epoch,
         format_version: checkpoint.format_version,
@@ -124,6 +137,7 @@ fn audit_checkpoint(mapping: &Mapping, checkpoint: &Checkpoint, slot_offset: u64
         reachable_objects: reachable,
         unreachable_objects: unreachable,
         edges,
+        object_scopes,
         issues,
     })
 }

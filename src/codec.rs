@@ -47,7 +47,9 @@ pub(crate) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self { Self { bytes, pos: 0 } }
+    #[allow(dead_code)]
     pub(crate) fn position(&self) -> usize { self.pos }
+    #[allow(dead_code)]
     pub(crate) fn remaining(&self) -> usize { self.bytes.len().saturating_sub(self.pos) }
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).ok_or_else(|| Error::Corruption("decoder overflow".into()))?;

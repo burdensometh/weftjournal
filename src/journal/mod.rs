@@ -1,6 +1,6 @@
 //! Double-buffered checkpoint journal.
 
-use crate::allocator::{AllocationTable, Extent, ExtentState};
+use crate::allocator::{AllocationTable, Extent, ExtentState, ScopeRecord, MAX_SCOPES, MAX_SCOPE_NAME};
 use crate::codec::{checksum, Decoder, Encoder};
 use crate::mapping::Mapping;
 use crate::object::ObjectRef;
@@ -11,6 +11,10 @@ pub const CHECKPOINT_MAGIC_V2: &[u8; 8] = b"WFTCP2\0\0";
 pub const CHECKPOINT_MAGIC_V1: &[u8; 8] = b"WFTCP1\0\0";
 pub const MAX_ROOTS: usize = 128;
 pub const MAX_PINS: usize = 512;
+// Checkpoint v2 spends 32 bytes per extent (8 offset, 8 length, 8 generation,
+// 1 state, 2 scope, 5 reserved) plus a variable scope table.  The encoder also
+// enforces the fixed slot byte budget, so pathological root/pin/scope tables
+// fail with LimitExceeded rather than a torn slot.
 pub const MAX_EXTENTS: usize = 768;
 pub const MAX_ROOT_NAME: usize = 128;
 
@@ -71,13 +75,20 @@ impl Checkpoint {
         e.put_u32(self.allocations.extents().len() as u32);
         e.put_u32(self.roots.len() as u32);
         e.put_u32(self.pins.len() as u32);
-        e.put_u32(0);
+        e.put_u32(self.allocations.scopes().len() as u32);
+        for scope in self.allocations.scopes() {
+            e.put_u16(scope.id);
+            e.put_u16(scope.name.len() as u16);
+            e.put_bytes(scope.name.as_bytes());
+            e.put_u64(scope.limit_bytes);
+        }
         for extent in self.allocations.extents() {
             e.put_u64(extent.offset);
             e.put_u64(extent.len);
             e.put_u64(extent.generation);
             e.put_u8(extent.state as u8);
-            e.put_bytes(&[0u8; 7]);
+            e.put_u16(extent.scope);
+            e.put_bytes(&[0u8; 5]);
         }
         for (name, reference) in &self.roots {
             validate_root_name(name)?;
@@ -152,11 +163,20 @@ fn decode_v2(slot: &[u8], arena_len: u64) -> Result<Checkpoint> {
     let extent_count = d.u32()? as usize;
     let root_count = d.u32()? as usize;
     let pin_count = d.u32()? as usize;
-    d.u32()?;
-    if extent_count > MAX_EXTENTS || root_count > MAX_ROOTS || pin_count > MAX_PINS {
+    let scope_count = d.u32()? as usize;
+    if extent_count > MAX_EXTENTS || root_count > MAX_ROOTS || pin_count > MAX_PINS || scope_count > MAX_SCOPES {
         return Err(Error::Corruption("checkpoint count exceeds format limit".into()));
     }
-    let extents = decode_extents(&mut d, extent_count)?;
+    let mut scopes = Vec::with_capacity(scope_count);
+    for _ in 0..scope_count {
+        let id = d.u16()?;
+        let name_len = d.u16()? as usize;
+        if name_len == 0 || name_len > MAX_SCOPE_NAME { return Err(Error::Corruption("invalid scope name length".into())); }
+        let name = std::str::from_utf8(d.take(name_len)?).map_err(|_| Error::Corruption("scope name is not UTF-8".into()))?.to_owned();
+        let limit_bytes = d.u64()?;
+        scopes.push(ScopeRecord { id, name, limit_bytes });
+    }
+    let extents = decode_extents(&mut d, extent_count, true)?;
     let mut roots = BTreeMap::new();
     for _ in 0..root_count {
         let name_len = d.u16()? as usize;
@@ -168,7 +188,7 @@ fn decode_v2(slot: &[u8], arena_len: u64) -> Result<Checkpoint> {
     }
     let mut pins = BTreeSet::new();
     for _ in 0..pin_count { pins.insert(ObjectRef::new(d.u64()?, d.u64()?)?); }
-    let allocations = AllocationTable::from_parts(arena_len, append_end, next_generation, extents)?;
+    let allocations = AllocationTable::from_parts(arena_len, append_end, next_generation, extents, scopes)?;
     let checkpoint = Checkpoint { format_version: 2, epoch, allocations, roots, pins };
     checkpoint.validate()?;
     Ok(checkpoint)
@@ -186,8 +206,8 @@ fn decode_v1(slot: &[u8], arena_len: u64) -> Result<Checkpoint> {
     if version != 1 || extent_count > MAX_EXTENTS { return Err(Error::Corruption("invalid v1 checkpoint header".into())); }
     let root_offset = d.u64()?;
     let root_generation = d.u64()?;
-    let extents = decode_extents(&mut d, extent_count)?;
-    let allocations = AllocationTable::from_parts(arena_len, append_end, next_generation, extents)?;
+    let extents = decode_extents(&mut d, extent_count, false)?;
+    let allocations = AllocationTable::from_parts(arena_len, append_end, next_generation, extents, Vec::new())?;
     let mut roots = BTreeMap::new();
     if root_offset != 0 || root_generation != 0 {
         let root = ObjectRef::new(root_offset, root_generation)?;
@@ -199,15 +219,17 @@ fn decode_v1(slot: &[u8], arena_len: u64) -> Result<Checkpoint> {
     Ok(checkpoint)
 }
 
-fn decode_extents(d: &mut Decoder<'_>, count: usize) -> Result<Vec<Extent>> {
+fn decode_extents(d: &mut Decoder<'_>, count: usize, scoped: bool) -> Result<Vec<Extent>> {
     let mut extents = Vec::with_capacity(count);
     for _ in 0..count {
         let offset = d.u64()?;
         let len = d.u64()?;
         let generation = d.u64()?;
         let state = ExtentState::decode(d.u8()?)?;
-        d.take(7)?;
-        extents.push(Extent { offset, len, generation, state });
+        // V1 images predate scopes: every extent is unscoped.
+        let scope = if scoped { d.u16()? } else { 0 };
+        d.take(if scoped { 5 } else { 7 })?;
+        extents.push(Extent { offset, len, generation, state, scope });
     }
     Ok(extents)
 }

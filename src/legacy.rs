@@ -38,6 +38,7 @@ pub fn create_v1_image(path: impl AsRef<Path>, arena_len: u64, payload: &[u8]) -
         e.put_u64(item.len);
         e.put_u64(item.generation);
         e.put_u8(item.state as u8);
+        // V1 has no scope field; the original 7 reserved bytes are preserved.
         e.put_bytes(&[0u8; 7]);
     }
     let used = e.len();

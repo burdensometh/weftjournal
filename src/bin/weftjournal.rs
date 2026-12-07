@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use weftjournal::{legacy, Store, StoreOptions};
 
 fn usage() -> ! {
-    eprintln!("usage:\n  weftjournal create <image> [bytes]\n  weftjournal put <image> <root> <text>\n  weftjournal get <image> <root>\n  weftjournal audit <image>\n  weftjournal reclaim <image>\n  weftjournal make-v1 <image> <text>");
+    eprintln!("usage:\n  weftjournal create <image> [bytes]\n  weftjournal put <image> <root> <text>\n  weftjournal get <image> <root>\n  weftjournal audit <image>\n  weftjournal reclaim <image>\n  weftjournal scope <image> <name> <limit-bytes>\n  weftjournal scopes <image>\n  weftjournal put-scoped <image> <scope> <root> <text>\n  weftjournal move <image> <root> <scope>\n  weftjournal make-v1 <image> <text>");
     std::process::exit(2)
 }
 
@@ -52,6 +52,57 @@ fn run() -> weftjournal::Result<()> {
             let plan = store.plan_reclaim()?;
             let result = store.apply_reclaim(plan)?;
             println!("epoch={} reclaimed_objects={} reclaimed_bytes={}", result.committed_epoch, result.reclaimed.len(), result.reclaimed_bytes);
+            for credit in result.credited_scopes {
+                let name = credit.scope_name.unwrap_or_else(|| "unscoped".to_string());
+                println!("credited scope={name} bytes={} objects={} used_after={}", credit.bytes, credit.objects, credit.used_after);
+            }
+        }
+        "scope" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            let name = args.next().unwrap_or_else(|| usage());
+            let limit_bytes = args.next().map(|v| v.parse::<u64>().unwrap_or_else(|_| usage())).unwrap_or_else(|| usage());
+            let mut store = Store::open(&path)?;
+            let record = store.define_scope(&name, limit_bytes)?;
+            println!("scope {} id={} limit={}", record.name, record.id, record.limit_bytes);
+        }
+        "scopes" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            let store = Store::open(&path)?;
+            for usage in store.scope_usages()? {
+                let name = usage.name.unwrap_or_else(|| "unscoped".to_string());
+                let limit = usage.limit_bytes.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+                let remaining = usage.remaining_bytes.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string());
+                println!("scope={name} id={} used={} objects={} limit={limit} remaining={remaining}", usage.id, usage.used_bytes, usage.object_count);
+            }
+        }
+        "put-scoped" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            let scope_name = args.next().unwrap_or_else(|| usage());
+            let root = args.next().unwrap_or_else(|| usage());
+            let text = args.next().unwrap_or_else(|| usage());
+            let mut store = Store::open(&path)?;
+            let scope = store.scope_id(&scope_name)?;
+            let mut tx = store.begin()?;
+            let reference = tx.allocate_in(scope, text.as_bytes(), &[])?;
+            tx.set_root(&root, reference)?;
+            let receipt = tx.commit()?;
+            let charge = receipt.charged_scopes.iter().find(|c| c.reference == reference);
+            match charge {
+                Some(c) => println!("published {root}={reference} at epoch {} scope={} charged={} used={}/{}", receipt.committed_epoch, c.scope, c.bytes, c.used_after, c.limit_bytes.unwrap_or(0)),
+                None => println!("published {root}={reference} at epoch {}", receipt.committed_epoch),
+            }
+        }
+        "move" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            let root = args.next().unwrap_or_else(|| usage());
+            let scope_name = args.next().unwrap_or_else(|| usage());
+            let mut store = Store::open(&path)?;
+            let reference = store.root(&root)?;
+            let scope = store.scope_id(&scope_name)?;
+            let (transfer, _) = store.move_to_scope(reference, scope)?;
+            let from = transfer.from_name.unwrap_or_else(|| "unscoped".to_string());
+            let to = transfer.to_name.unwrap_or_else(|| "unscoped".to_string());
+            println!("moved {reference} bytes={} from={from} to={to} to_used={}", transfer.bytes, transfer.to_used_after);
         }
         "make-v1" => {
             let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));

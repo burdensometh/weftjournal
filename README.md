@@ -4,6 +4,49 @@ WeftJournal is a Rust library and small demonstration program for a persistent b
 
 The backend is an ordinary local file. Writes first change a volatile image. Cache-line flushes copy 64-byte lines into the file, and drains call a durability barrier. Tests can stop after any line or before or after a barrier, so crash cases use real partially written images and the same reopen path as normal operation.
 
+## Scoped quotas
+
+A **scope** is a durable, non-borrowable byte budget for one business range.
+Bytes are charged to a scope when an object is allocated into it, so a caller
+can split a large object from the legacy root into its own reservation without
+giving that reservation to anyone else.
+
+```rust
+let mut store = Store::open("arena.img")?;
+store.define_scope("orders", 4096)?;
+let orders = store.scope_id("orders")?;
+let mut tx = store.begin()?;
+let obj = tx.allocate_in(orders, b"order", &[])?;
+tx.set_root("orders.head", obj)?;
+let receipt = tx.commit()?;
+// receipt.charged_scopes explains the exact extent charged to each scope.
+# Ok::<(), weftjournal::Error>(())
+```
+
+Guarantees the accounting keeps:
+
+- **Isolation.** `allocate_in` checks only the target scope's remaining budget
+  before any mutation. An exhausted scope returns [`Error::QuotaExceeded`] even
+  when sibling scopes or the physical arena still have room; a refused
+  allocation consumes neither a generation nor a byte.
+- **Single ownership.** Every extent records its owning scope. A shared object
+  reached through several graphs is charged exactly once, and
+  `Store::object_scope` reports the owner.
+- **Explainability.** `CommitReceipt::charged_scopes` lists, per created object,
+  the scope, the aligned byte extent, usage before/after, and the limit;
+  `ScopeUsage` reports live usage per scope. Reclaim returns `credited_scopes`
+  naming which scope was credited for which bytes.
+- **Crash safety.** Usage is *derived* from the durable extent map rather than
+  kept in a mutable counter. Aborted transactions, interrupted commits, and
+  reopen therefore cannot lose quota or credit released bytes twice: the
+  reopened checkpoint shows exactly the old or exactly the new charge, never
+  both.
+- **Migration.** V1 images carry no scope table; they open and migrate with all
+  pre-existing extents unscoped (`id 0`).
+
+`weftjournal scope <image> <name> <bytes>`, `weftjournal scopes`, and
+`weftjournal put-scoped` demonstrate the same behaviour from the CLI.
+
 ## Layout
 
 - `src/mapping/` owns the file image, dirty lines, flushes, drains, and fault schedule.

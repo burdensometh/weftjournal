@@ -1,5 +1,6 @@
 //! Reachability-based reclaim planning.
 
+use crate::allocator::{ScopeId, ScopeRecord};
 use crate::journal::Checkpoint;
 use crate::mapping::Mapping;
 use crate::object::{decode, ObjectRef};
@@ -21,6 +22,50 @@ pub struct ReclaimResult {
     pub committed_epoch: u64,
     pub reclaimed: Vec<ObjectRef>,
     pub reclaimed_bytes: u64,
+    /// Which scope was credited for each released object, and that scope's
+    /// usage after the commit.
+    pub credited_scopes: Vec<ScopeCredit>,
+}
+
+/// Explanation of quota credit returned to one scope by reclaim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeCredit {
+    pub scope: ScopeId,
+    pub scope_name: Option<String>,
+    pub bytes: u64,
+    pub objects: usize,
+    pub used_after: u64,
+    pub limit_bytes: Option<u64>,
+    pub remaining_bytes: Option<u64>,
+}
+
+/// Group released extents by the scope that owned them.  A shared object owned
+/// by one scope appears once in `released`, so its bytes are credited once.
+pub(crate) fn credit_scopes(released: &[crate::allocator::Extent], scopes: &[ScopeRecord]) -> Vec<ScopeCredit> {
+    let mut by_scope: std::collections::BTreeMap<ScopeId, (u64, usize)> = std::collections::BTreeMap::new();
+    for extent in released {
+        let entry = by_scope.entry(extent.scope).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(extent.len);
+        entry.1 += 1;
+    }
+    let mut credits = Vec::new();
+    for (scope, (bytes, objects)) in by_scope {
+        let record = if scope == crate::allocator::UNSCOPED {
+            None
+        } else {
+            scopes.iter().find(|s| s.id == scope)
+        };
+        credits.push(ScopeCredit {
+            scope,
+            scope_name: record.map(|r| r.name.clone()),
+            bytes,
+            objects,
+            used_after: 0,
+            limit_bytes: record.map(|r| r.limit_bytes),
+            remaining_bytes: None,
+        });
+    }
+    credits
 }
 
 pub(crate) fn plan(mapping: &Mapping, checkpoint: &Checkpoint) -> Result<ReclaimPlan> {

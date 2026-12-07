@@ -16,13 +16,14 @@ pub mod proof;
 pub mod reclaim;
 mod store;
 
+pub use crate::allocator::{ScopeId, ScopeRecord, ScopeTransfer, ScopeUsage, UNSCOPED};
 pub use crate::error::{Error, Result};
 pub use crate::journal::{Checkpoint, RootEntry};
 pub use crate::mapping::{FaultPlan, PersistEvent};
 pub use crate::object::{Object, ObjectRef};
 pub use crate::proof::{AuditIssue, AuditIssueKind, AuditReport};
-pub use crate::reclaim::{ReclaimPlan, ReclaimResult};
-pub use crate::store::{CommitReceipt, Store, StoreOptions, Transaction};
+pub use crate::reclaim::{ReclaimPlan, ReclaimResult, ScopeCredit};
+pub use crate::store::{CommitReceipt, ScopeCharge, Store, StoreOptions, Transaction};
 
 /// Every externally addressable record begins on a simulated cache line.
 pub const CACHE_LINE: u64 = 64;

@@ -10,6 +10,10 @@ pub enum Error {
     InvalidReference { offset: u64, generation: u64 },
     StaleReference { offset: u64, expected: u64, actual: u64 },
     UnknownRoot(String),
+    UnknownScope(String),
+    DuplicateScope(String),
+    InvalidScope(u16),
+    QuotaExceeded { scope: String, requested: u64, used: u64, limit: u64 },
     Conflict { expected_epoch: u64, actual_epoch: u64 },
     StalePlan { planned_epoch: u64, actual_epoch: u64 },
     InjectedCrash(String),
@@ -37,6 +41,13 @@ impl Display for Error {
                 "stale object reference at {offset}: expected generation {expected}, current generation is {actual}"
             ),
             Error::UnknownRoot(name) => write!(f, "unknown root {name:?}"),
+            Error::UnknownScope(name) => write!(f, "unknown scope {name:?}"),
+            Error::DuplicateScope(name) => write!(f, "scope {name:?} already exists"),
+            Error::InvalidScope(id) => write!(f, "invalid scope identifier {id}"),
+            Error::QuotaExceeded { scope, requested, used, limit } => write!(
+                f,
+                "scope {scope:?} quota exhausted: requested {requested} bytes, {used} of {limit} already used"
+            ),
             Error::Conflict { expected_epoch, actual_epoch } => write!(
                 f,
                 "checkpoint conflict: expected epoch {expected_epoch}, current epoch is {actual_epoch}"

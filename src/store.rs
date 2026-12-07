@@ -3,7 +3,8 @@ use crate::mapping::{FaultPlan, Mapping, PersistEvent};
 use crate::object::{self, Object, ObjectRef};
 use crate::proof::{self, AuditReport};
 use crate::reclaim::{self, ReclaimPlan, ReclaimResult};
-use crate::{Error, Result, CACHE_LINE, CHECKPOINT_A, CHECKPOINT_SIZE};
+use crate::recovery::{self, RetirementRecovery};
+use crate::{Error, Result, CHECKPOINT_A, CHECKPOINT_SIZE};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,7 @@ pub struct Store {
     checkpoint: Checkpoint,
     active_slot: u64,
     poisoned: bool,
+    last_retirement_recovery: RetirementRecovery,
 }
 
 impl Store {
@@ -40,13 +42,23 @@ impl Store {
         mapping.write(CHECKPOINT_A, &bytes)?;
         mapping.flush_range(CHECKPOINT_A, CHECKPOINT_SIZE)?;
         mapping.drain()?;
-        Ok(Self { mapping, checkpoint, active_slot: CHECKPOINT_A, poisoned: false })
+        Ok(Self { mapping, checkpoint, active_slot: CHECKPOINT_A, poisoned: false, last_retirement_recovery: RetirementRecovery::default() })
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mapping = Mapping::open(path)?;
+        let mut mapping = Mapping::open(path)?;
         let selected = read_selected(&mapping)?;
-        Ok(Self { mapping, checkpoint: selected.checkpoint, active_slot: selected.slot_offset, poisoned: false })
+        // Resume any interrupted post-commit header scrub before the store
+        // becomes usable.  Nothing here can decide ownership: the selected
+        // checkpoint is already the sole source of truth for allocation.
+        let recovery_report = recovery::recover(&mut mapping, &selected.checkpoint)?;
+        Ok(Self {
+            mapping,
+            checkpoint: selected.checkpoint,
+            active_slot: selected.slot_offset,
+            poisoned: false,
+            last_retirement_recovery: recovery_report,
+        })
     }
 
     pub fn path(&self) -> &Path { self.mapping.path() }
@@ -63,6 +75,10 @@ impl Store {
     }
 
     pub fn persist_events(&self) -> &[PersistEvent] { self.mapping.events() }
+
+    /// Report of the retirement recovery performed (or resumed) at open, or
+    /// of the most recent explicit [`Store::recover_retirements`] call.
+    pub fn retirement_recovery(&self) -> &RetirementRecovery { &self.last_retirement_recovery }
 
     pub fn roots(&self) -> impl Iterator<Item = RootEntry> + '_ { self.checkpoint.roots() }
 
@@ -117,29 +133,52 @@ impl Store {
         }
         let previous_epoch = self.checkpoint.epoch;
         let mut next = self.checkpoint.clone();
-        let released = next.allocations.release_many(&plan.reclaim)?;
-        for extent in &released {
-            self.mapping.zero(extent.offset, CACHE_LINE)?;
-        }
-        let result = (|| {
-            for extent in &released { self.mapping.flush_range(extent.offset, CACHE_LINE)?; }
-            self.mapping.drain()?;
-            next.epoch = next.epoch.checked_add(1).ok_or(Error::LimitExceeded("checkpoint epoch"))?;
-            next.format_version = 2;
-            self.persist_checkpoint(&next)?;
-            Ok(())
-        })();
-        if let Err(err) = result {
+        next.allocations.release_many(&plan.reclaim)?;
+
+        // Phase 1 — commit the free table first.  No retired object header is
+        // touched yet, so every address keeps an explainable owner: a stop at
+        // any point before this checkpoint is durable simply reopens the old
+        // graph, with the old headers intact and the extents still allocated.
+        // The inactive-slot CRC makes the allocated-to-free transition atomic.
+        next.epoch = next.epoch.checked_add(1).ok_or(Error::LimitExceeded("checkpoint epoch"))?;
+        next.format_version = 2;
+        if let Err(err) = self.persist_checkpoint(&next) {
             self.poisoned = true;
             return Err(err);
         }
         self.checkpoint = next;
+
+        // Phase 2 — scrub stale headers from extents the committed table now
+        // considers free.  This is a best-effort cleanup of obsolete records,
+        // not a state transition: the free table is already the durable
+        // source of truth.  A stop here is resumed idempotently on reopen,
+        // and the generation guard inside the routine protects any object
+        // newly allocated at the same address.
+        let recovery_report = match recovery::recover(&mut self.mapping, &self.checkpoint) {
+            Ok(report) => report,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(err);
+            }
+        };
+        self.last_retirement_recovery = recovery_report;
         Ok(ReclaimResult {
             previous_epoch,
             committed_epoch: self.checkpoint.epoch,
             reclaimed: plan.reclaim,
             reclaimed_bytes: plan.reclaim_bytes,
         })
+    }
+
+    /// Explicitly resume retirement recovery against the current committed
+    /// checkpoint.  [`Store::open`] already runs this automatically; the
+    /// method exists so callers can verify idempotence or re-run the sweep
+    /// without reopening the image.
+    pub fn recover_retirements(&mut self) -> Result<RetirementRecovery> {
+        self.ensure_usable()?;
+        let report = recovery::recover(&mut self.mapping, &self.checkpoint)?;
+        self.last_retirement_recovery = report.clone();
+        Ok(report)
     }
 
     pub fn migrate_to_v2(&mut self) -> Result<Option<CommitReceipt>> {

@@ -11,9 +11,19 @@ The backend is an ordinary local file. Writes first change a volatile image. Cac
 - `src/object/` encodes checksummed object headers, child references, and payloads.
 - `src/journal/` encodes two 32 KiB checkpoint slots and selects the newest complete epoch.
 - `src/reclaim/` marks from named roots and durable pins, then produces an epoch-bound plan.
+- `src/recovery/` performs the recoverable retirement sweep that resumes after any crash.
 - `src/proof/` independently decodes persisted bytes and rebuilds the graph for audit.
 
 The two checkpoint slots occupy bytes `0..65536`; object storage starts at byte `65536`. A commit persists all newly allocated object lines and drains them before it writes the inactive checkpoint slot. Reopen accepts a slot only when its full-slot CRC and internal allocation contracts are valid.
+
+## Recoverable retirement
+
+Reclaim never erases an object before the free table is durable. The sequence is split at the checkpoint commit boundary, so every address always has an explainable owner:
+
+1. **Commit the free table first.** `apply_reclaim` marks the unreachable extents free in a new checkpoint and publishes it through the double-buffered slot. Every retired object header is still intact on disk. A stop at any point before this slot is durable simply reopens the previous checkpoint: the extents remain allocated at their original generations and the old graph stays fully readable, so retirement can be retried against the same epoch.
+2. **Scrub stale headers afterward.** Once the free table is committed, headers left inside *free* extents are zeroed. This is a cleanup of obsolete records, not a state transition. `Store::open` runs the same idempotent sweep automatically, so a stop mid-scrub is resumed on the next reopen; an explicit `recover_retirements` (or the `recover` CLI command) re-runs it without reopening.
+
+The sweep only erases a header that still parses (magic and header checksum verify), whose recorded offset matches the free extent start and whose record fits inside that extent, and whose generation is older than the checkpoint's persisted `next_generation`. A freshly allocated object — even one whose data lines reached disk before its checkpoint — uses a generation at or above `next_generation`, so it is reported as in-flight and preserved. Repeated recovery therefore cannot erase a new object that recycled a retired address, and reuse always hands out a strictly higher generation (enforced both by the monotonic generation counter in every checkpoint and an in-memory per-offset check in the allocator). The independent audit only traverses extents the committed table marks allocated, so it never revives a stale header from free space.
 
 ## Quick run
 

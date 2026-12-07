@@ -108,6 +108,71 @@ pub(crate) fn encode(reference: ObjectRef, children: &[ObjectRef], payload: &[u8
     Ok(EncodedObject { bytes, total_len })
 }
 
+/// Fields of an object header that can be inspected without trusting that
+/// the surrounding extent is still allocated.
+///
+/// Only bytes inside the fixed-size header line are read.  A value is
+/// returned only when the magic and header checksum verify, so arbitrary
+/// garbage in free space is never mistaken for a retired object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderSummary {
+    pub generation: u64,
+    pub recorded_offset: u64,
+    pub total_len: u64,
+    pub format_version: u16,
+}
+
+/// Inspect the first cache line at `offset` for a valid object header.
+///
+/// Returns `Ok(None)` when the line is zeroed or does not parse as an
+/// object record.  This is the only decode path allowed to target a free
+/// extent: it neither follows references nor reads the object body.
+pub(crate) fn peek_header(mapping: &Mapping, offset: u64) -> Result<Option<HeaderSummary>> {
+    let header = match mapping.read(offset, OBJECT_HEADER_LEN) {
+        Ok(bytes) => bytes,
+        // The line may sit beyond the volatile image of a torn store; treat
+        // it as unreadable rather than as a candidate header.
+        Err(Error::OutOfSpace { .. }) => return Ok(None),
+        Err(other) => return Err(other),
+    };
+    if header.iter().all(|b| *b == 0) {
+        return Ok(None);
+    }
+    let mut d = Decoder::new(header);
+    let magic = d.take(8)?;
+    let format_version = match magic {
+        m if m == OBJECT_MAGIC_V2 => 2u16,
+        m if m == OBJECT_MAGIC_V1 => 1u16,
+        _ => return Ok(None),
+    };
+    let version = d.u16()?;
+    if version != format_version {
+        return Ok(None);
+    }
+    let _flags = d.u16()?;
+    let header_len = d.u32()? as u64;
+    let total_len = d.u64()?;
+    let generation = d.u64()?;
+    let _payload_len = d.u64()?;
+    let _child_count = d.u32()?;
+    let _body_checksum = d.u32()?;
+    let recorded_offset = d.u64()?;
+    let header_checksum = d.u32()?;
+    let _reserved = d.u32()?;
+    if header_len != OBJECT_HEADER_LEN || total_len < OBJECT_HEADER_LEN || total_len % CACHE_LINE != 0 {
+        return Ok(None);
+    }
+    if generation == 0 {
+        return Ok(None);
+    }
+    // The checksum covers the first 56 bytes, matching `decode_from_bytes`.
+    let prefix_len = 56;
+    if checksum(&header[..prefix_len]) != header_checksum {
+        return Ok(None);
+    }
+    Ok(Some(HeaderSummary { generation, recorded_offset, total_len, format_version }))
+}
+
 pub(crate) fn decode(mapping: &Mapping, reference: ObjectRef, extent_len: u64) -> Result<Object> {
     if extent_len < OBJECT_HEADER_LEN { return Err(Error::Corruption(format!("extent for {reference} is smaller than an object header"))); }
     let header = mapping.read(reference.offset, OBJECT_HEADER_LEN)?;

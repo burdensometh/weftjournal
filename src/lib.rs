@@ -14,6 +14,7 @@ pub mod mapping;
 pub mod object;
 pub mod proof;
 pub mod reclaim;
+pub mod recovery;
 mod store;
 
 pub use crate::error::{Error, Result};
@@ -22,6 +23,7 @@ pub use crate::mapping::{FaultPlan, PersistEvent};
 pub use crate::object::{Object, ObjectRef};
 pub use crate::proof::{AuditIssue, AuditIssueKind, AuditReport};
 pub use crate::reclaim::{ReclaimPlan, ReclaimResult};
+pub use crate::recovery::RetirementRecovery;
 pub use crate::store::{CommitReceipt, Store, StoreOptions, Transaction};
 
 /// Every externally addressable record begins on a simulated cache line.

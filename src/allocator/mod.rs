@@ -3,7 +3,7 @@
 use crate::codec::align_up;
 use crate::object::ObjectRef;
 use crate::{Error, Result, CACHE_LINE, DATA_START};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -45,16 +45,32 @@ pub struct AllocationTable {
     append_end: u64,
     next_generation: u64,
     extents: Vec<Extent>,
+    /// Highest generation ever handed out at each offset this table has seen.
+    /// The durable guarantee is the monotonic `next_generation` persisted in
+    /// every checkpoint; this map adds an in-memory check that an offset that
+    /// has completed retirement can only be reused at a strictly higher
+    /// generation.  Entries survive `release` on purpose.
+    offset_generations: BTreeMap<u64, u64>,
 }
 
 impl AllocationTable {
     pub fn empty(arena_len: u64) -> Result<Self> {
         if arena_len <= DATA_START { return Err(Error::InvalidFormat("arena has no data region".into())); }
-        Ok(Self { arena_len, append_end: DATA_START, next_generation: 1, extents: Vec::new() })
+        Ok(Self { arena_len, append_end: DATA_START, next_generation: 1, extents: Vec::new(), offset_generations: BTreeMap::new() })
     }
 
     pub(crate) fn from_parts(arena_len: u64, append_end: u64, next_generation: u64, extents: Vec<Extent>) -> Result<Self> {
-        let table = Self { arena_len, append_end, next_generation, extents };
+        let table = Self {
+            arena_len,
+            append_end,
+            next_generation,
+            offset_generations: extents
+                .iter()
+                .filter(|e| e.state == ExtentState::Allocated)
+                .map(|e| (e.offset, e.generation))
+                .collect(),
+            extents,
+        };
         table.validate()?;
         Ok(table)
     }
@@ -104,7 +120,19 @@ impl AllocationTable {
 
         let allocated = if let Some(index) = candidate {
             let free = self.extents.remove(index);
+            // Reuse is only allowed after the offset has been retired, and
+            // the new tenant must outrank every generation this table has
+            // previously observed at this address.
+            if let Some(&previous) = self.offset_generations.get(&free.offset) {
+                if generation <= previous {
+                    return Err(Error::Corruption(format!(
+                        "reuse of {} would regress generation {previous} -> {generation}",
+                        free.offset
+                    )));
+                }
+            }
             let allocated = Extent { offset: free.offset, len, generation, state: ExtentState::Allocated };
+            self.offset_generations.insert(allocated.offset, generation);
             self.extents.push(allocated.clone());
             if free.len > len {
                 self.extents.push(Extent {
@@ -121,6 +149,7 @@ impl AllocationTable {
                 return Err(Error::OutOfSpace { requested: len, available: self.arena_len.saturating_sub(self.append_end) });
             }
             let allocated = Extent { offset: self.append_end, len, generation, state: ExtentState::Allocated };
+            self.offset_generations.insert(allocated.offset, generation);
             self.append_end = end;
             self.extents.push(allocated.clone());
             allocated
@@ -178,6 +207,11 @@ impl AllocationTable {
         if cursor < append_end {
             rebuilt.push(Extent { offset: cursor, len: append_end - cursor, generation: 0, state: ExtentState::Free });
         }
+        self.offset_generations = rebuilt
+            .iter()
+            .filter(|e| e.state == ExtentState::Allocated)
+            .map(|e| (e.offset, e.generation))
+            .collect();
         self.extents = rebuilt;
         self.append_end = append_end;
         self.validate()

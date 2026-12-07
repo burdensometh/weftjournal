@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use weftjournal::{legacy, Store, StoreOptions};
 
 fn usage() -> ! {
-    eprintln!("usage:\n  weftjournal create <image> [bytes]\n  weftjournal put <image> <root> <text>\n  weftjournal get <image> <root>\n  weftjournal audit <image>\n  weftjournal reclaim <image>\n  weftjournal make-v1 <image> <text>");
+    eprintln!("usage:\n  weftjournal create <image> [bytes]\n  weftjournal put <image> <root> <text>\n  weftjournal get <image> <root>\n  weftjournal audit <image>\n  weftjournal reclaim <image>\n  weftjournal recover <image>\n  weftjournal make-v1 <image> <text>");
     std::process::exit(2)
 }
 
@@ -52,6 +52,19 @@ fn run() -> weftjournal::Result<()> {
             let plan = store.plan_reclaim()?;
             let result = store.apply_reclaim(plan)?;
             println!("epoch={} reclaimed_objects={} reclaimed_bytes={}", result.committed_epoch, result.reclaimed.len(), result.reclaimed_bytes);
+        }
+        "recover" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+            let mut store = Store::open(&path)?;
+            let report = store.recover_retirements()?;
+            println!(
+                "epoch={} scanned_free_extents={} scrubbed_objects={} scrubbed_bytes={} preserved_in_flight={}",
+                store.epoch(),
+                report.scanned_free_extents,
+                report.scrubbed.len(),
+                report.scrubbed_bytes,
+                report.preserved_in_flight.len(),
+            );
         }
         "make-v1" => {
             let path = PathBuf::from(args.next().unwrap_or_else(|| usage()));

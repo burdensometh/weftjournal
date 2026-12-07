@@ -23,9 +23,20 @@ pub struct ReclaimResult {
     pub reclaimed_bytes: u64,
 }
 
-pub(crate) fn plan(mapping: &Mapping, checkpoint: &Checkpoint) -> Result<ReclaimPlan> {
+/// Plan reclamation for `checkpoint`.
+///
+/// `reader_seeds` are identities protected by open epoch read views (their
+/// leases). They are treated as reachable roots for this plan only: the lease
+/// set is process-local and never persisted, so closing every view releases
+/// the protection again.
+pub(crate) fn plan(
+    mapping: &Mapping,
+    checkpoint: &Checkpoint,
+    reader_seeds: &BTreeSet<ObjectRef>,
+) -> Result<ReclaimPlan> {
     let mut seeds: BTreeSet<ObjectRef> = checkpoint.roots.values().copied().collect();
     seeds.extend(checkpoint.pins.iter().copied());
+    seeds.extend(reader_seeds.iter().copied());
     let roots: Vec<ObjectRef> = seeds.iter().copied().collect();
     let mut reachable = BTreeSet::new();
     let mut queue: VecDeque<ObjectRef> = roots.iter().copied().collect();

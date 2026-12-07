@@ -3,9 +3,12 @@ use crate::mapping::{FaultPlan, Mapping, PersistEvent};
 use crate::object::{self, Object, ObjectRef};
 use crate::proof::{self, AuditReport};
 use crate::reclaim::{self, ReclaimPlan, ReclaimResult};
+use crate::view::{ReadView, ViewRegistry};
 use crate::{Error, Result, CACHE_LINE, CHECKPOINT_A, CHECKPOINT_SIZE};
 use std::collections::{BTreeSet, VecDeque};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -30,6 +33,7 @@ pub struct Store {
     checkpoint: Checkpoint,
     active_slot: u64,
     poisoned: bool,
+    views: Arc<ViewRegistry>,
 }
 
 impl Store {
@@ -40,13 +44,25 @@ impl Store {
         mapping.write(CHECKPOINT_A, &bytes)?;
         mapping.flush_range(CHECKPOINT_A, CHECKPOINT_SIZE)?;
         mapping.drain()?;
-        Ok(Self { mapping, checkpoint, active_slot: CHECKPOINT_A, poisoned: false })
+        Ok(Self {
+            mapping,
+            checkpoint,
+            active_slot: CHECKPOINT_A,
+            poisoned: false,
+            views: ViewRegistry::new(),
+        })
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mapping = Mapping::open(path)?;
         let selected = read_selected(&mapping)?;
-        Ok(Self { mapping, checkpoint: selected.checkpoint, active_slot: selected.slot_offset, poisoned: false })
+        Ok(Self {
+            mapping,
+            checkpoint: selected.checkpoint,
+            active_slot: selected.slot_offset,
+            poisoned: false,
+            views: ViewRegistry::new(),
+        })
     }
 
     pub fn path(&self) -> &Path { self.mapping.path() }
@@ -78,6 +94,54 @@ impl Store {
 
     pub fn get_root(&self, name: &str) -> Result<Object> { self.get(self.root(name)?) }
 
+    /// Open a read view pinned to the checkpoint epoch currently committed in
+    /// this store.
+    ///
+    /// The returned [`ReadView`] owns a frozen copy of that epoch's root
+    /// table and allocation map plus an independent handle to the image
+    /// file. It also registers an ephemeral reader lease so reclaim through
+    /// this store cannot free identities the view may still read. The lease
+    /// is released when the view is closed or dropped; other views are
+    /// unaffected.
+    pub fn read_view(&self) -> Result<ReadView> {
+        self.ensure_usable()?;
+        let checkpoint = self.checkpoint.clone();
+        // Protect the whole pinned allocation universe: the view's frozen
+        // table can name any of these identities, not only current roots.
+        let protected: BTreeSet<ObjectRef> = checkpoint
+            .allocations
+            .allocated()
+            .map(|extent| ObjectRef { offset: extent.offset, generation: extent.generation })
+            .collect();
+        let image = OpenOptions::new().read(true).open(self.mapping.path())?;
+        let id = self.views.register(checkpoint.epoch, protected);
+        Ok(ReadView::new(
+            id,
+            checkpoint,
+            self.mapping.path().to_path_buf(),
+            image,
+            Arc::clone(&self.views),
+        ))
+    }
+
+    /// Alias for [`Store::read_view`].
+    pub fn view(&self) -> Result<ReadView> { self.read_view() }
+
+    /// Alias for [`Store::read_view`].
+    pub fn open_view(&self) -> Result<ReadView> { self.read_view() }
+
+    /// Alias for [`Store::read_view`].
+    pub fn snapshot(&self) -> Result<ReadView> { self.read_view() }
+
+    /// Alias for [`Store::read_view`].
+    pub fn read_snapshot(&self) -> Result<ReadView> { self.read_view() }
+
+    /// Number of currently open read views holding leases on this store.
+    pub fn active_read_views(&self) -> usize { self.views.active_views() }
+
+    /// Epochs with at least one open read-view lease, sorted and deduplicated.
+    pub fn read_view_epochs(&self) -> Vec<u64> { self.views.lease_epochs() }
+
     pub fn begin(&mut self) -> Result<Transaction<'_>> {
         self.ensure_usable()?;
         let base_epoch = self.checkpoint.epoch;
@@ -101,7 +165,8 @@ impl Store {
 
     pub fn plan_reclaim(&self) -> Result<ReclaimPlan> {
         self.ensure_usable()?;
-        reclaim::plan(&self.mapping, &self.checkpoint)
+        let reader_seeds = self.views.protected_refs();
+        reclaim::plan(&self.mapping, &self.checkpoint, &reader_seeds)
     }
 
     pub fn apply_reclaim(&mut self, plan: ReclaimPlan) -> Result<ReclaimResult> {

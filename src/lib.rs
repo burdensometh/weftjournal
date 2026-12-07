@@ -14,15 +14,35 @@ pub mod mapping;
 pub mod object;
 pub mod proof;
 pub mod reclaim;
+pub mod view;
 mod store;
 
-pub use crate::error::{Error, Result};
+pub use crate::error::{Error, Result, ViewInvalidation, ViewInvalidationKind};
 pub use crate::journal::{Checkpoint, RootEntry};
 pub use crate::mapping::{FaultPlan, PersistEvent};
 pub use crate::object::{Object, ObjectRef};
 pub use crate::proof::{AuditIssue, AuditIssueKind, AuditReport};
 pub use crate::reclaim::{ReclaimPlan, ReclaimResult};
 pub use crate::store::{CommitReceipt, Store, StoreOptions, Transaction};
+pub use crate::view::{pinned_root_map, ReadView};
+
+/// Alternative name for an epoch-pinned [`ReadView`].
+pub type Snapshot = ReadView;
+/// Alternative name for an epoch-pinned [`ReadView`].
+pub type EpochView = ReadView;
+/// Alternative name for an epoch-pinned [`ReadView`].
+pub type ReadSnapshot = ReadView;
+
+/// Alias module for callers that name the same facility a "snapshot" rather
+/// than a read view.
+pub mod snapshot {
+    pub use crate::error::{ViewInvalidation, ViewInvalidationKind};
+    pub use crate::view::{pinned_root_map, ReadView};
+    /// Alias for [`ReadView`].
+    pub type Snapshot = crate::view::ReadView;
+    /// Alias for [`ReadView`].
+    pub type ReadSnapshot = crate::view::ReadView;
+}
 
 /// Every externally addressable record begins on a simulated cache line.
 pub const CACHE_LINE: u64 = 64;

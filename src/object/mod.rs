@@ -119,6 +119,33 @@ pub(crate) fn decode_persisted(mapping: &Mapping, reference: ObjectRef, extent_l
     decode_from_bytes(header, |total_len| mapping.read_persisted(reference.offset, total_len), reference, extent_len)
 }
 
+/// Decode a complete record from an already-read byte slice. Used by epoch
+/// read views that own their own image handle and observe live file bytes.
+pub(crate) fn decode_bytes(record: &[u8], reference: ObjectRef, extent_len: u64) -> Result<Object> {
+    if record.len() < OBJECT_HEADER_LEN as usize {
+        return Err(Error::Corruption(format!(
+            "extent for {reference} is smaller than an object header ({} bytes)",
+            record.len()
+        )));
+    }
+    let header = &record[..OBJECT_HEADER_LEN as usize];
+    decode_from_bytes(
+        header,
+        |total_len| {
+            let end = total_len as usize;
+            if end > record.len() {
+                return Err(Error::Corruption(format!(
+                    "object at {reference} declares {total_len} bytes but only {} were read",
+                    record.len()
+                )));
+            }
+            Ok(&record[..end])
+        },
+        reference,
+        extent_len,
+    )
+}
+
 fn decode_from_bytes<'a, F>(header: &[u8], read_all: F, reference: ObjectRef, extent_len: u64) -> Result<Object>
 where F: FnOnce(u64) -> Result<&'a [u8]> {
     let mut d = Decoder::new(header);

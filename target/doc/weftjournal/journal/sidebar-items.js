@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHECKPOINT_MAGIC_V1","CHECKPOINT_MAGIC_V2","MAX_EXTENTS","MAX_PINS","MAX_ROOTS","MAX_ROOT_NAME"],"struct":["Checkpoint","RootEntry"]};

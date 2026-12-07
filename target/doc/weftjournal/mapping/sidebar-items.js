@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FaultPlan","PersistEvent"],"struct":["Mapping"]};

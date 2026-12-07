@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ExtentState"],"struct":["AllocationTable","Extent"]};

@@ -11,7 +11,7 @@ The backend is an ordinary local file. Writes first change a volatile image. Cac
 - `src/object/` encodes checksummed object headers, child references, and payloads.
 - `src/journal/` encodes two 32 KiB checkpoint slots and selects the newest complete epoch.
 - `src/reclaim/` marks from named roots and durable pins, then produces an epoch-bound plan.
-- `src/proof/` independently decodes persisted bytes and rebuilds the graph for audit.
+- `src/proof/` independently streams the persisted checkpoint record by record and rebuilds reachability for audit, without materializing two full checkpoint trees.
 
 The two checkpoint slots occupy bytes `0..65536`; object storage starts at byte `65536`. A commit persists all newly allocated object lines and drains them before it writes the inactive checkpoint slot. Reopen accepts a slot only when its full-slot CRC and internal allocation contracts are valid.
 

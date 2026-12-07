@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CACHE_LINE","CHECKPOINT_A","CHECKPOINT_B","CHECKPOINT_SIZE","DATA_START"],"enum":["Error"],"mod":["allocator","batch","journal","legacy","mapping","object","proof","reclaim"],"struct":["CommitReceipt","Store","StoreOptions","Transaction"],"type":["Result"]};

@@ -1,0 +1,2 @@
+createSrcSidebar('[["weftjournal",["",[["allocator",[],["mod.rs"]],["journal",[],["mod.rs"]],["mapping",[],["mod.rs"]],["object",[],["mod.rs"]],["proof",[],["mod.rs"]],["reclaim",[],["mod.rs"]]],["batch.rs","codec.rs","error.rs","legacy.rs","lib.rs","store.rs"]]]]');
+//{"start":19,"fragment_lengths":[244]}

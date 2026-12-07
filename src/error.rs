@@ -16,6 +16,11 @@ pub enum Error {
     TransactionClosed,
     StorePoisoned,
     LimitExceeded(&'static str),
+    BatchDuplicateSeq { seq: u64 },
+    BatchMissingSeq { batch_id: String, seq: u64 },
+    BatchDuplicateRoot { name: String },
+    BatchIdConflict { batch_id: String },
+    BatchEmpty,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +54,21 @@ impl Display for Error {
             Error::TransactionClosed => write!(f, "transaction is already closed"),
             Error::StorePoisoned => write!(f, "store must be reopened after an interrupted commit"),
             Error::LimitExceeded(limit) => write!(f, "format limit exceeded: {limit}"),
+            Error::BatchDuplicateSeq { seq } => {
+                write!(f, "batch sequence number {seq} is explained by more than one entry")
+            }
+            Error::BatchMissingSeq { batch_id, seq } => write!(
+                f,
+                "batch {batch_id:?} references sequence number {seq} which has no entry in the batch"
+            ),
+            Error::BatchDuplicateRoot { name } => {
+                write!(f, "batch declares root name {name:?} more than once")
+            }
+            Error::BatchIdConflict { batch_id } => write!(
+                f,
+                "batch id {batch_id:?} was already committed with different content; retry the original batch or use a new id"
+            ),
+            Error::BatchEmpty => write!(f, "import batch must contain at least one object entry"),
         }
     }
 }

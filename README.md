@@ -46,3 +46,84 @@ assert_eq!(reopened.get_root("main")?.payload, b"parent");
 
 WeftJournal is an experimental storage component. It makes its persistence model observable and testable, but it does not claim that a regular file reproduces every CPU, filesystem, or NVRAM failure mode.
 
+## Batch imports
+
+`Store::import_batch` atomically imports a whole batch of objects whose edges use
+batch-local sequence numbers. A parent may reference a child that appears later
+in the list: every entry carries a unique `seq`, and `BatchRef::Seq(seq)` is
+resolved through the batch's own `seq -> ObjectRef` map after all extents are
+allocated. `BatchRef::External(ObjectRef)` wires an edge to an object already
+in the store ("old reference").
+
+```rust
+use weftjournal::{BatchEntry, BatchRef, BatchRequest, BatchRoot, Store, StoreOptions};
+
+let mut store = Store::create("batch.img", StoreOptions::default())?;
+let request = BatchRequest::new("batch-2026-12-07-01")
+    // Parent is listed first and references seq 20, the child listed later.
+    .with_entry(BatchEntry::new(10, b"parent", vec![BatchRef::Seq(20)]))
+    .with_entry(BatchEntry::new(20, b"child", vec![]))
+    .with_root(BatchRoot::new("main", 10));
+
+let report = store.import_batch(request)?;
+assert!(!report.replayed);
+assert_eq!(report.unreachable_sequences, vec![]);      // entries not rooted from the batch roots
+assert!(report.external_refs.is_empty());             // distinct old refs wired in
+let parent = report.sequences[&10];
+let child = report.sequences[&20];
+assert_eq!(store.get_root("main")?.children, vec![child]);
+# Ok::<(), weftjournal::Error>(())
+```
+
+The contract enforced by the implementation:
+
+- **Unique sequence interpretation.** Duplicate `seq` values, edges or roots
+  naming a missing `seq`, and duplicate root names inside one batch are rejected
+  before any allocation or write.
+- **Two separate reports.** `BatchImportReport.unreachable_sequences` lists
+  batch entries not reachable from the batch's declared roots via local edges
+  (they are still imported and later appear as reclaimable allocations);
+  `BatchImportReport.external_refs` lists every distinct external old reference
+  with its verified extent length and the sequences that own it.
+- **Old refs must still be the original generation and complete.** Each external
+  `(offset, generation)` is checked against the current allocation table (exact
+  generation; a reused offset with a new generation is
+  `Error::StaleReference`) and the object record is fully decoded with valid
+  header/body checksums. A stale or incomplete old ref rejects the whole batch.
+- **All-or-nothing visibility.** Structural/validation failures happen before
+  mutation and roll the transaction's volatile writes back; persistence
+  failures poison the store exactly like a normal commit, and reopen selects
+  the newest complete checkpoint. In every failure case none of the batch's new
+  roots are visible.
+- **Exactly-once retry.** Each request has a client `batch_id`; the committed
+  batch ledger is persisted inside the checkpoint extension. Re-submitting the
+  same id with the same content returns the original report with
+  `replayed == true` (no new epoch, no duplicate objects), in-process and after
+  reopen — including when the first attempt's checkpoint became durable just
+  as an injected crash was reported. Reusing an id with different content is
+  `Error::BatchIdConflict`.
+
+The same operation is available through `Transaction::import_batch` (stage
+only; commit the transaction to publish) and through the vocabulary variant
+`Store::import(ImportRequest { items, roots, .. })`.
+
+The CLI drives the same path from a line-oriented batch file:
+
+```text
+weftjournal import-batch batch.img batch.txt
+```
+
+```text
+id batch-2026-12-07-01
+entry 10 706172656e74
+entry 20 6368696c64
+local 10 20
+external 10 65536 1
+root 10 main
+```
+
+`entry <seq> [hex-payload]`, `local <owner> <target>`,
+`external <owner> <offset> <generation>`, and `root <seq> <name>` (the
+name-first order `root <name> <seq>` is also accepted). Re-running the command
+prints `replayed` and does not advance the epoch.
+

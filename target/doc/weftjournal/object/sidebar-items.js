@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CHILDREN","OBJECT_HEADER_LEN","OBJECT_MAGIC_V1","OBJECT_MAGIC_V2"],"struct":["Object","ObjectRef"]};

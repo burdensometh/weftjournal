@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BATCH_EXT_MAGIC","CHECKPOINT_MAGIC_V1","CHECKPOINT_MAGIC_V2","MAX_BATCHES","MAX_BATCH_ENTRIES","MAX_BATCH_ID_LEN","MAX_EXTENTS","MAX_PINS","MAX_ROOTS","MAX_ROOT_NAME"],"struct":["BatchEntryRecord","BatchRootRecord","Checkpoint","CommittedBatch","ExternalBatchRecord","RootEntry"]};

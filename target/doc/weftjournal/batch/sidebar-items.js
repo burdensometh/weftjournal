@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BatchRef","ImportRef"],"fn":["parse_text_request"],"struct":["BatchEntry","BatchImportReport","BatchRequest","BatchRoot","BatchRootOut","BatchStage","ExternalRefReport","ImportItem","ImportRequest"],"type":["BatchEdge","BatchReport","ImportEdge","ImportReport"]};

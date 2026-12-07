@@ -5,6 +5,7 @@
 //! generation)`.  An offset may be reused after reclaim, but a stale reference
 //! can never name the new object at that offset.
 
+pub mod batch;
 mod codec;
 mod error;
 pub mod allocator;
@@ -16,8 +17,16 @@ pub mod proof;
 pub mod reclaim;
 mod store;
 
+pub use crate::batch::{
+    parse_text_request, Batch, BatchChild, BatchEdge, BatchEntry, BatchImport, BatchImportReport,
+    BatchImportRequest, BatchItem, BatchNode, BatchObject, BatchRef, BatchReport, BatchRequest,
+    BatchRoot, BatchRootOut, BatchStage, ExternalRefReport, ImportEdge, ImportItem, ImportRef,
+    ImportReport, ImportRequest,
+};
 pub use crate::error::{Error, Result};
-pub use crate::journal::{Checkpoint, RootEntry};
+pub use crate::journal::{
+    CommittedBatch, ExternalBatchRecord, BatchEntryRecord, BatchRootRecord, Checkpoint, RootEntry,
+};
 pub use crate::mapping::{FaultPlan, PersistEvent};
 pub use crate::object::{Object, ObjectRef};
 pub use crate::proof::{AuditIssue, AuditIssueKind, AuditReport};
